@@ -1,0 +1,18 @@
+{
+  "name": "Dompet AI - Asisten Keuangan Pribadi",
+  "short_name": "Dompet AI",
+  "description": "Asisten pencatat keuangan pribadi berbasis AI dengan chat, foto struk, voice note, anggaran, dan manajemen hutang.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#efeae2",
+  "theme_color": "#008069",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
