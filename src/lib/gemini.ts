@@ -2,6 +2,7 @@ import { GoogleGenAI, Type, type Part, type Schema } from "@google/genai";
 
 const PRIMARY_MODEL = "gemini-3.5-flash";
 const FALLBACK_MODEL = "gemini-2.5-flash";
+const SECONDARY_FALLBACK_MODEL = "gemini-3.5-flash-lite";
 
 export type FinancialIntent =
   | "record_transaction"
@@ -329,19 +330,30 @@ export async function analyzeFinancialMessage(
   let modelUsed = PRIMARY_MODEL;
   let response;
 
+  const runFallbackChain = async () => {
+    try {
+      modelUsed = FALLBACK_MODEL;
+      return await generateWithModel(FALLBACK_MODEL);
+    } catch (fallbackErr) {
+      if (isModelNotFoundError(fallbackErr) || isTransientError(fallbackErr)) {
+        modelUsed = SECONDARY_FALLBACK_MODEL;
+        return await generateWithModel(SECONDARY_FALLBACK_MODEL);
+      }
+      throw fallbackErr;
+    }
+  };
+
   try {
     response = await generateWithModel(PRIMARY_MODEL);
   } catch (error) {
     if (isModelNotFoundError(error)) {
-      modelUsed = FALLBACK_MODEL;
-      response = await generateWithModel(FALLBACK_MODEL);
+      response = await runFallbackChain();
     } else if (isTransientError(error)) {
       await sleep(1000);
       try {
         response = await generateWithModel(PRIMARY_MODEL);
       } catch {
-        modelUsed = FALLBACK_MODEL;
-        response = await generateWithModel(FALLBACK_MODEL);
+        response = await runFallbackChain();
       }
     } else {
       throw error;
