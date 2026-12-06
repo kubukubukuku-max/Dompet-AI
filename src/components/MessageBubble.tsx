@@ -22,6 +22,7 @@ import type {
 
 export type AttachedEntity =
   | { entityType: "transaction"; data: TransactionRecord }
+  | { entityType: "transactions"; data: TransactionRecord[] }
   | { entityType: "budget"; data: BudgetRecord }
   | { entityType: "debt"; data: DebtRecord };
 
@@ -42,12 +43,17 @@ interface MessageBubbleProps {
     messageKey: string,
     entity: AttachedEntity
   ) => Promise<void>;
+  onDeleteTransactionItem?: (
+    messageKey: string,
+    transactionId: string
+  ) => Promise<void>;
 }
 
 export function MessageBubble({
   message,
   onUpdateEntity,
   onDeleteEntity,
+  onDeleteTransactionItem,
 }: MessageBubbleProps) {
   const isUser = message.sender === "user";
   const messageKey = message.id ?? message.localId ?? "";
@@ -56,21 +62,26 @@ export function MessageBubble({
 
   const entity = message.entity;
   const [amountInput, setAmountInput] = useState<string>(() => {
-    if (!entity) return "";
+    if (!entity || entity.entityType === "transactions") return "";
     if (entity.entityType === "budget") return String(entity.data.limit_amount);
     return String(entity.data.amount);
   });
   const [labelInput, setLabelInput] = useState<string>(() => {
-    if (!entity) return "";
+    if (!entity || entity.entityType === "transactions") return "";
     if (entity.entityType === "debt") return entity.data.person_name;
     return entity.data.category;
   });
   const [descInput, setDescInput] = useState<string>(() => {
-    if (!entity || entity.entityType === "budget") return "";
+    if (
+      !entity ||
+      entity.entityType === "budget" ||
+      entity.entityType === "transactions"
+    )
+      return "";
     return entity.data.description ?? "";
   });
   const [dateInput, setDateInput] = useState<string>(() => {
-    if (!entity) return "";
+    if (!entity || entity.entityType === "transactions") return "";
     if (entity.entityType === "transaction")
       return entity.data.transaction_date;
     if (entity.entityType === "debt") return entity.data.due_date ?? "";
@@ -78,7 +89,7 @@ export function MessageBubble({
   });
 
   const startEdit = () => {
-    if (!entity) return;
+    if (!entity || entity.entityType === "transactions") return;
     setAmountInput(
       entity.entityType === "budget"
         ? String(entity.data.limit_amount)
@@ -177,8 +188,76 @@ export function MessageBubble({
 
         <p className="whitespace-pre-wrap break-words">{message.text_content}</p>
 
-        {/* Interactive Confirmation Card */}
-        {!isUser && entity && !message.deletedEntity && (
+        {/* Multi-Transaction Interactive Confirmation Card */}
+        {!isUser &&
+          entity &&
+          entity.entityType === "transactions" &&
+          entity.data.length > 0 &&
+          !message.deletedEntity && (
+            <div className="mt-2.5 rounded-xl bg-[#f7f8fa] dark:bg-[#111b21]/70 border border-black/8 dark:border-white/10 p-2.5 text-xs space-y-2">
+              <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-black/5 dark:border-white/10">
+                <div className="flex items-center gap-1.5 font-semibold text-[#008069] dark:text-[#00a884]">
+                  <Receipt className="w-3.5 h-3.5" />
+                  <span>{entity.data.length} Transaksi Tercatat</span>
+                </div>
+                <span className="font-bold tabular-nums text-[#111b21] dark:text-[#e9edef]">
+                  Total{" "}
+                  {formatRupiah(
+                    entity.data.reduce((sum, item) => sum + Number(item.amount), 0)
+                  )}
+                </span>
+              </div>
+
+              <div className="space-y-1.5">
+                {entity.data.map((item, itemIdx) => (
+                  <div
+                    key={item.id ?? `${item.category}-${itemIdx}`}
+                    className="flex items-center justify-between gap-2 rounded-lg bg-white dark:bg-[#202c33] px-2 py-1.5 border border-black/5 dark:border-white/5"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-medium text-[#111b21] dark:text-[#e9edef] truncate">
+                        {item.description || item.category}
+                      </p>
+                      <p className="text-[10px] text-[#54656f] dark:text-[#aebac1]">
+                        {item.category} • {formatDateID(item.transaction_date)}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5 flex-shrink-0">
+                      <span
+                        className={`font-semibold tabular-nums ${
+                          item.type === "income"
+                            ? "text-emerald-600 dark:text-emerald-400"
+                            : "text-[#111b21] dark:text-[#e9edef]"
+                        }`}
+                      >
+                        {item.type === "income" ? "+" : "-"}
+                        {formatRupiah(Number(item.amount))}
+                      </span>
+                      {item.id && onDeleteTransactionItem && (
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() =>
+                            void onDeleteTransactionItem(messageKey, item.id!)
+                          }
+                          title="Hapus item ini"
+                          className="p-1 rounded text-[#8696a0] hover:text-rose-500 transition-colors"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+        {/* Single-Entity Interactive Confirmation Card */}
+        {!isUser &&
+          entity &&
+          entity.entityType !== "transactions" &&
+          !message.deletedEntity && (
           <div className="mt-2.5 rounded-xl bg-[#f7f8fa] dark:bg-[#111b21]/70 border border-black/8 dark:border-white/10 p-2.5 text-xs">
             {!editing ? (
               <>

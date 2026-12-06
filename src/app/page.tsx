@@ -220,7 +220,23 @@ export default function HomePage() {
         body: JSON.stringify(payload),
       });
 
-      const data = await response.json();
+      const rawText = await response.text();
+      let data: {
+        error?: string;
+        reply?: string;
+        userMessage?: { id: string; created_at: string };
+        assistantMessage?: { id: string; created_at: string };
+        entity?: AttachedEntity | null;
+      };
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        throw new Error(
+          response.status === 504 || response.status === 502
+            ? "Server AI sedang sibuk atau timeout. Silakan coba kirim ulang."
+            : `Respons server tidak valid (${response.status}). Silakan coba lagi.`
+        );
+      }
       if (!response.ok) {
         throw new Error(data.error || "Gagal memproses pesan.");
       }
@@ -237,7 +253,7 @@ export default function HomePage() {
         localId: nextLocalId("bot"),
         sender: "bot",
         content_type: "text",
-        text_content: data.reply,
+        text_content: data.reply ?? "",
         created_at:
           data.assistantMessage?.created_at ?? new Date().toISOString(),
         entity,
@@ -290,7 +306,7 @@ export default function HomePage() {
     messageKey: string,
     updated: AttachedEntity
   ) => {
-    if (!updated.data.id) return;
+    if (updated.entityType === "transactions" || !updated.data.id) return;
 
     if (updated.entityType === "transaction") {
       const { error } = await supabase
@@ -339,7 +355,7 @@ export default function HomePage() {
     messageKey: string,
     entity: AttachedEntity
   ) => {
-    if (!entity.data.id) return;
+    if (entity.entityType === "transactions" || !entity.data.id) return;
 
     const table =
       entity.entityType === "transaction"
@@ -365,6 +381,40 @@ export default function HomePage() {
           ? { ...m, entity: null, deletedEntity: true }
           : m
       )
+    );
+    await refreshFinancialSummary();
+  };
+
+  const handleDeleteTransactionItem = async (
+    messageKey: string,
+    transactionId: string
+  ) => {
+    const { error } = await supabase
+      .from(TABLES.TRANSACTIONS)
+      .delete()
+      .eq("id", transactionId);
+
+    if (error) {
+      setErrorBanner(`Gagal menghapus transaksi: ${error.message}`);
+      return;
+    }
+
+    setMessages((prev) =>
+      prev.map((m) => {
+        if ((m.id ?? m.localId) !== messageKey) return m;
+        if (m.entity?.entityType !== "transactions") return m;
+        const remaining = m.entity.data.filter((tx) => tx.id !== transactionId);
+        if (remaining.length === 0) {
+          removeEntityFromMap(messageKey);
+          return { ...m, entity: null, deletedEntity: true };
+        }
+        const nextEntity: AttachedEntity = {
+          entityType: "transactions",
+          data: remaining,
+        };
+        saveEntityToMap(messageKey, nextEntity);
+        return { ...m, entity: nextEntity };
+      })
     );
     await refreshFinancialSummary();
   };
@@ -436,6 +486,7 @@ export default function HomePage() {
               message={msg}
               onUpdateEntity={handleUpdateEntity}
               onDeleteEntity={handleDeleteEntity}
+              onDeleteTransactionItem={handleDeleteTransactionItem}
             />
           ))}
 

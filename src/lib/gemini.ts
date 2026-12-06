@@ -1,8 +1,11 @@
 import { GoogleGenAI, Type, type Part, type Schema } from "@google/genai";
 
-const PRIMARY_MODEL = "gemini-3.5-flash";
-const FALLBACK_MODEL = "gemini-2.5-flash";
-const SECONDARY_FALLBACK_MODEL = "gemini-3.5-flash-lite";
+const PRIMARY_GEMINI_MODEL = "gemini-3.5-flash";
+const FALLBACK_GEMINI_MODEL = "gemini-2.5-flash";
+const SECONDARY_FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite";
+
+const DEFAULT_GROQ_MODEL = process.env.GROQ_MODEL || "llama-3.3-70b-versatile";
+const DEFAULT_XAI_MODEL = process.env.XAI_MODEL || "grok-3-mini";
 
 export type FinancialIntent =
   | "record_transaction"
@@ -41,7 +44,7 @@ export interface ExtractedSettleDebt {
 export interface GeminiStructuredResponse {
   intent: FinancialIntent;
   reply_text: string;
-  transaction: ExtractedTransaction | null;
+  transactions: ExtractedTransaction[] | null;
   budget: ExtractedBudget | null;
   debt: ExtractedDebt | null;
   settle_debt: ExtractedSettleDebt | null;
@@ -59,19 +62,21 @@ export interface AnalyzeFinancialMessageInput {
   context?: string;
 }
 
+const VALID_INTENTS: FinancialIntent[] = [
+  "record_transaction",
+  "set_budget",
+  "record_debt",
+  "settle_debt",
+  "query_report",
+  "chat",
+];
+
 const financialResponseSchema: Schema = {
   type: Type.OBJECT,
   properties: {
     intent: {
       type: Type.STRING,
-      enum: [
-        "record_transaction",
-        "set_budget",
-        "record_debt",
-        "settle_debt",
-        "query_report",
-        "chat",
-      ],
+      enum: VALID_INTENTS,
       description: "Intent utama dari pesan atau media yang dikirim pengguna.",
     },
     reply_text: {
@@ -79,38 +84,41 @@ const financialResponseSchema: Schema = {
       description:
         "Balasan ramah berbahasa Indonesia bergaya asisten keuangan pribadi.",
     },
-    transaction: {
-      type: Type.OBJECT,
+    transactions: {
+      type: Type.ARRAY,
       nullable: true,
       description:
-        "Detail transaksi jika intent adalah record_transaction, selain itu null.",
-      properties: {
-        type: {
-          type: Type.STRING,
-          enum: ["expense", "income"],
+        "Daftar transaksi jika intent adalah record_transaction (bisa 1 atau lebih item terpisah sesuai kategori), selain itu null.",
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          type: {
+            type: Type.STRING,
+            enum: ["expense", "income"],
+          },
+          amount: {
+            type: Type.NUMBER,
+          },
+          category: {
+            type: Type.STRING,
+          },
+          description: {
+            type: Type.STRING,
+          },
+          date_offset_days: {
+            type: Type.INTEGER,
+            description:
+              "Selisih hari dari hari ini (0 = hari ini, -1 = kemarin, -2 = 2 hari lalu).",
+          },
         },
-        amount: {
-          type: Type.NUMBER,
-        },
-        category: {
-          type: Type.STRING,
-        },
-        description: {
-          type: Type.STRING,
-        },
-        date_offset_days: {
-          type: Type.INTEGER,
-          description:
-            "Selisih hari dari hari ini (0 = hari ini, -1 = kemarin, -2 = 2 hari lalu).",
-        },
+        required: [
+          "type",
+          "amount",
+          "category",
+          "description",
+          "date_offset_days",
+        ],
       },
-      required: [
-        "type",
-        "amount",
-        "category",
-        "description",
-        "date_offset_days",
-      ],
     },
     budget: {
       type: Type.OBJECT,
@@ -184,7 +192,7 @@ const financialResponseSchema: Schema = {
   required: [
     "intent",
     "reply_text",
-    "transaction",
+    "transactions",
     "budget",
     "debt",
     "settle_debt",
@@ -196,18 +204,29 @@ Tugasmu adalah menganalisis pesan pengguna (berupa teks, rekaman suara/audio, at
 
 Aturan klasifikasi intent:
 1. "record_transaction": User mencatat pemasukan (gaji, bonus, jualan) atau pengeluaran (beli makan, bayar tagihan, struk belanja).
-   - Normalisasi kategori secara konsisten dalam bahasa Indonesia yang rapi, misalnya: "Makanan & Minuman", "Transportasi", "Belanja", "Tagihan", "Hiburan", "Kesehatan", "Gaji", "Pendapatan Lainnya", "Lainnya".
+   - WAJIB PISAHKAN MULTI-ITEM: Jika user menyebutkan lebih dari 1 item/transaksi dalam satu pesan (contoh: "beli lauk 5 ribu dan sandal 10 ribu", atau "sarapan 15rb, parkir 2rb, beli pulsa 25rb"), JANGAN digabung menjadi 1 transaksi! Pecah menjadi beberapa objek terpisah di dalam array "transactions", masing-masing dengan amount, category, dan description yang tepat.
+   - WAJIB COCOKKAN KATEGORI ANGGARAN YANG ADA: Periksa daftar "Anggaran kategori" pada konteks keuangan pengguna. Jika ada kategori anggaran yang maknanya cocok dengan item tersebut (misal anggaran "Uang Makan" atau "Makan" sudah ada, lalu user beli lauk/nasi/kopi), WAJIB gunakan nama kategori PERSIS seperti nama anggaran yang sudah ada itu agar langsung terpotong dari anggaran tersebut!
+   - Jika belum ada anggaran yang cocok, normalisasi kategori secara rapi dalam bahasa Indonesia: "Makanan & Minuman", "Transportasi", "Belanja", "Tagihan", "Hiburan", "Kesehatan", "Gaji", "Pendapatan Lainnya", "Lainnya".
    - date_offset_days: 0 untuk hari ini, -1 untuk kemarin, dst.
-2. "set_budget": User ingin mengatur atau mengubah batas anggaran bulanan suatu kategori (misal: "set budget makan 1.5 juta").
+2. "set_budget": User ingin mengatur atau mengubah batas anggaran bulanan suatu kategori (misal: "set budget uang makan 1.5 juta").
 3. "record_debt": User mencatat hutang ("payable": user meminjam uang) atau piutang ("receivable": orang lain meminjam uang dari user).
 4. "settle_debt": User membayar, melunasi, atau menerima pelunasan hutang/piutang dari seseorang.
 5. "query_report": User menanyakan ringkasan pengeluaran, pemasukan, sisa budget, atau daftar hutang/piutang.
 6. "chat": Sapaan, pertanyaan umum, atau obrolan yang tidak termasuk 5 intent di atas.
 
-Aturan output:
-- Field objek yang tidak relevan dengan intent HARUS bernilai null.
-- Pastikan nominal angka dalam Rupiah penuh (contoh: "25rb" -> 25000, "1.5jt" -> 1500000).
-- reply_text harus hangat, ringkas, dan natural dalam bahasa Indonesia.`;
+Aturan output JSON WAJIB:
+Kembalikan HANYA objek JSON valid dengan persis 6 key berikut:
+{
+  "intent": "record_transaction" | "set_budget" | "record_debt" | "settle_debt" | "query_report" | "chat",
+  "reply_text": "string balasan ramah berbahasa Indonesia",
+  "transactions": [ { "type": "expense"|"income", "amount": number, "category": "string", "description": "string", "date_offset_days": number } ] | null,
+  "budget": { "category": "string", "limit_amount": number } | null,
+  "debt": { "debt_type": "payable"|"receivable", "person_name": "string", "amount": number, "description": "string", "due_date": "YYYY-MM-DD"|null } | null,
+  "settle_debt": { "person_name": "string", "amount": number|null } | null
+}
+- Field objek/array yang tidak relevan dengan intent HARUS bernilai null.
+- Pastikan nominal angka dalam Rupiah penuh (contoh: "5 ribu" -> 5000, "25rb" -> 25000, "1.5jt" -> 1500000).
+- reply_text harus hangat, ringkas, menyebut rincian tiap item jika lebih dari satu, dan natural dalam bahasa Indonesia.`;
 
 function stripBase64DataUrlPrefix(base64: string): string {
   const commaIndex = base64.indexOf(",");
@@ -242,7 +261,12 @@ function isTransientError(error: unknown): boolean {
   }
 
   const errObj = error as { status?: number; code?: number; message?: string };
-  if (errObj.status === 503 || errObj.status === 429 || errObj.code === 503 || errObj.code === 429) {
+  if (
+    errObj.status === 503 ||
+    errObj.status === 429 ||
+    errObj.code === 503 ||
+    errObj.code === 429
+  ) {
     return true;
   }
 
@@ -261,6 +285,117 @@ function isTransientError(error: unknown): boolean {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizeStructuredResponse(
+  raw: Record<string, unknown>
+): GeminiStructuredResponse {
+  const intentRaw = String(raw.intent ?? "chat") as FinancialIntent;
+  const intent: FinancialIntent = VALID_INTENTS.includes(intentRaw)
+    ? intentRaw
+    : "chat";
+
+  const reply_text =
+    typeof raw.reply_text === "string" && raw.reply_text.trim()
+      ? raw.reply_text.trim()
+      : "Siap, pesan kamu sudah saya terima!";
+
+  let transactions: ExtractedTransaction[] | null = null;
+  if (Array.isArray(raw.transactions) && raw.transactions.length > 0) {
+    const mapped: ExtractedTransaction[] = raw.transactions
+      .filter(
+        (t): t is Record<string, unknown> =>
+          Boolean(t && typeof t === "object")
+      )
+      .map((t): ExtractedTransaction => ({
+        type: t.type === "income" ? "income" : "expense",
+        amount: Number(t.amount) || 0,
+        category: String(t.category || "Lainnya").trim(),
+        description: String(t.description || "").trim(),
+        date_offset_days: Number.isFinite(Number(t.date_offset_days))
+          ? Math.trunc(Number(t.date_offset_days))
+          : 0,
+      }))
+      .filter((t) => t.amount > 0);
+    transactions = mapped.length > 0 ? mapped : null;
+  } else if (raw.transaction && typeof raw.transaction === "object") {
+    const t = raw.transaction as Record<string, unknown>;
+    const amt = Number(t.amount) || 0;
+    if (amt > 0) {
+      transactions = [
+        {
+          type: t.type === "income" ? "income" : "expense",
+          amount: amt,
+          category: String(t.category || "Lainnya").trim(),
+          description: String(t.description || "").trim(),
+          date_offset_days: Number.isFinite(Number(t.date_offset_days))
+            ? Math.trunc(Number(t.date_offset_days))
+            : 0,
+        },
+      ];
+    }
+  }
+
+  return {
+    intent,
+    reply_text,
+    transactions,
+    budget: (raw.budget as ExtractedBudget | null) ?? null,
+    debt: (raw.debt as ExtractedDebt | null) ?? null,
+    settle_debt: (raw.settle_debt as ExtractedSettleDebt | null) ?? null,
+  };
+}
+
+async function callOpenAICompatibleProvider(options: {
+  providerLabel: string;
+  endpoint: string;
+  apiKey: string;
+  model: string;
+  text: string;
+  context?: string;
+}): Promise<GeminiStructuredResponse & { model_used: string }> {
+  const userContent = options.context
+    ? `Konteks keuangan pengguna saat ini:\n${options.context}\n\nPesan pengguna:\n${options.text}`
+    : options.text;
+
+  const res = await fetch(options.endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${options.apiKey}`,
+    },
+    body: JSON.stringify({
+      model: options.model,
+      temperature: 0.2,
+      response_format: { type: "json_object" },
+      messages: [
+        { role: "system", content: SYSTEM_INSTRUCTION },
+        { role: "user", content: userContent },
+      ],
+    }),
+    signal: AbortSignal.timeout(8000),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(
+      `${options.providerLabel} error ${res.status}: ${errText.slice(0, 200)}`
+    );
+  }
+
+  const data = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const content = data.choices?.[0]?.message?.content;
+  if (!content) {
+    throw new Error(`Empty response from ${options.providerLabel}.`);
+  }
+
+  const parsed = JSON.parse(content) as Record<string, unknown>;
+  return {
+    ...normalizeStructuredResponse(parsed),
+    model_used: `${options.providerLabel}/${options.model}`,
+  };
 }
 
 function getGeminiClient(): GoogleGenAI {
@@ -312,6 +447,46 @@ function buildContentParts(input: AnalyzeFinancialMessageInput): Part[] {
 export async function analyzeFinancialMessage(
   input: AnalyzeFinancialMessageInput
 ): Promise<GeminiStructuredResponse & { model_used: string }> {
+  const isTextOnly = Boolean(
+    input.text?.trim() && !input.image?.data && !input.audio?.data
+  );
+
+  // Smart auto-routing: use ultra-fast Groq or xAI Grok for text-only chat when configured,
+  // and automatically fall back to Gemini on any error or for multimodal (image/audio) input.
+  if (isTextOnly && input.text) {
+    const groqKey = process.env.GROQ_API_KEY?.trim();
+    if (groqKey) {
+      try {
+        return await callOpenAICompatibleProvider({
+          providerLabel: "groq",
+          endpoint: "https://api.groq.com/openai/v1/chat/completions",
+          apiKey: groqKey,
+          model: DEFAULT_GROQ_MODEL,
+          text: input.text.trim(),
+          context: input.context,
+        });
+      } catch (err) {
+        console.warn("Groq fast-path failed, falling back:", err);
+      }
+    }
+
+    const xaiKey = process.env.XAI_API_KEY?.trim();
+    if (xaiKey) {
+      try {
+        return await callOpenAICompatibleProvider({
+          providerLabel: "xai",
+          endpoint: "https://api.x.ai/v1/chat/completions",
+          apiKey: xaiKey,
+          model: DEFAULT_XAI_MODEL,
+          text: input.text.trim(),
+          context: input.context,
+        });
+      } catch (err) {
+        console.warn("xAI Grok fast-path failed, falling back to Gemini:", err);
+      }
+    }
+  }
+
   const ai = getGeminiClient();
   const parts = buildContentParts(input);
 
@@ -327,31 +502,31 @@ export async function analyzeFinancialMessage(
     });
   };
 
-  let modelUsed = PRIMARY_MODEL;
+  let modelUsed = PRIMARY_GEMINI_MODEL;
   let response;
 
   const runFallbackChain = async () => {
     try {
-      modelUsed = FALLBACK_MODEL;
-      return await generateWithModel(FALLBACK_MODEL);
+      modelUsed = FALLBACK_GEMINI_MODEL;
+      return await generateWithModel(FALLBACK_GEMINI_MODEL);
     } catch (fallbackErr) {
       if (isModelNotFoundError(fallbackErr) || isTransientError(fallbackErr)) {
-        modelUsed = SECONDARY_FALLBACK_MODEL;
-        return await generateWithModel(SECONDARY_FALLBACK_MODEL);
+        modelUsed = SECONDARY_FALLBACK_GEMINI_MODEL;
+        return await generateWithModel(SECONDARY_FALLBACK_GEMINI_MODEL);
       }
       throw fallbackErr;
     }
   };
 
   try {
-    response = await generateWithModel(PRIMARY_MODEL);
+    response = await generateWithModel(PRIMARY_GEMINI_MODEL);
   } catch (error) {
     if (isModelNotFoundError(error)) {
       response = await runFallbackChain();
     } else if (isTransientError(error)) {
       await sleep(1000);
       try {
-        response = await generateWithModel(PRIMARY_MODEL);
+        response = await generateWithModel(PRIMARY_GEMINI_MODEL);
       } catch {
         response = await runFallbackChain();
       }
@@ -365,9 +540,9 @@ export async function analyzeFinancialMessage(
     throw new Error("Empty response received from Gemini.");
   }
 
-  const parsed = JSON.parse(rawText) as GeminiStructuredResponse;
+  const parsed = JSON.parse(rawText) as Record<string, unknown>;
   return {
-    ...parsed,
+    ...normalizeStructuredResponse(parsed),
     model_used: modelUsed,
   };
 }

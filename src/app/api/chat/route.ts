@@ -88,9 +88,11 @@ async function fetchFinancialContext(): Promise<string> {
 
   if (budgets.length > 0) {
     const budgetList = budgets
-      .map((b) => `${b.category}: ${formatRupiah(Number(b.limit_amount))}`)
+      .map((b) => `"${b.category}": ${formatRupiah(Number(b.limit_amount))}`)
       .join(", ");
-    lines.push(`- Anggaran kategori: ${budgetList}`);
+    lines.push(
+      `- Anggaran kategori bulan ini (WAJIB pakai nama kategori yang persis sama jika transaksi cocok): ${budgetList}`
+    );
   }
 
   if (unpaidDebts.length > 0) {
@@ -307,40 +309,58 @@ export async function POST(request: Request) {
     const warnings: string[] = [];
     let createdEntity:
       | { entityType: "transaction"; data: TransactionRecord }
+      | { entityType: "transactions"; data: TransactionRecord[] }
       | { entityType: "budget"; data: BudgetRecord }
       | { entityType: "debt"; data: DebtRecord }
       | null = null;
 
-    if (aiResult.intent === "record_transaction" && aiResult.transaction) {
-      const tx = aiResult.transaction;
-      const transactionDate = getDateFromOffset(tx.date_offset_days);
+    if (
+      aiResult.intent === "record_transaction" &&
+      aiResult.transactions &&
+      aiResult.transactions.length > 0
+    ) {
+      const rowsToInsert = aiResult.transactions.map((tx) => ({
+        message_id: userMsgData?.id ?? null,
+        type: tx.type,
+        amount: tx.amount,
+        category: tx.category,
+        description: tx.description,
+        transaction_date: getDateFromOffset(tx.date_offset_days),
+      }));
 
-      const { data: insertedTx, error: txError } = await supabase
+      const { data: insertedRows, error: txError } = await supabase
         .from(TABLES.TRANSACTIONS)
-        .insert({
-          message_id: userMsgData?.id ?? null,
-          type: tx.type,
-          amount: tx.amount,
-          category: tx.category,
-          description: tx.description,
-          transaction_date: transactionDate,
-        })
-        .select()
-        .single();
+        .insert(rowsToInsert)
+        .select();
 
       if (txError) {
         throw new Error(`Gagal mencatat transaksi: ${txError.message}`);
       }
 
-      if (insertedTx) {
+      const savedTxs = (insertedRows ?? []) as TransactionRecord[];
+      if (savedTxs.length === 1) {
         createdEntity = {
           entityType: "transaction",
-          data: insertedTx as TransactionRecord,
+          data: savedTxs[0],
+        };
+      } else if (savedTxs.length > 1) {
+        createdEntity = {
+          entityType: "transactions",
+          data: savedTxs,
         };
       }
 
-      if (tx.type === "expense") {
-        const budgetWarning = await checkCategoryBudgetWarning(tx.category);
+      const uniqueExpenseCategories = Array.from(
+        new Set(
+          aiResult.transactions
+            .filter((tx) => tx.type === "expense")
+            .map((tx) => tx.category.trim())
+            .filter(Boolean)
+        )
+      );
+
+      for (const category of uniqueExpenseCategories) {
+        const budgetWarning = await checkCategoryBudgetWarning(category);
         if (budgetWarning) warnings.push(budgetWarning);
       }
 
@@ -462,7 +482,8 @@ export async function POST(request: Request) {
       assistantMessage: botMsgData,
       entity: createdEntity,
       extracted: {
-        transaction: aiResult.transaction,
+        transactions: aiResult.transactions,
+        transaction: aiResult.transactions?.[0] ?? null,
         budget: aiResult.budget,
         debt: aiResult.debt,
         settle_debt: aiResult.settle_debt,
