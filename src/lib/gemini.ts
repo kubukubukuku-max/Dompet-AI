@@ -4,7 +4,8 @@ const PRIMARY_GEMINI_MODEL = "gemini-3.5-flash";
 const FALLBACK_GEMINI_MODEL = "gemini-2.5-flash";
 const SECONDARY_FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite";
 
-const DEFAULT_GROQ_MODEL = process.env.GROQ_MODEL || "llama-3.3-70b-versatile";
+const DEFAULT_GROQ_MODEL = process.env.GROQ_MODEL || "qwen/qwen3.8-27b";
+const FALLBACK_GROQ_MODEL = "openai/gpt-oss-120b";
 const DEFAULT_XAI_MODEL = process.env.XAI_MODEL || "grok-3-mini";
 
 export type FinancialIntent =
@@ -456,17 +457,19 @@ export async function analyzeFinancialMessage(
   if (isTextOnly && input.text) {
     const groqKey = process.env.GROQ_API_KEY?.trim();
     if (groqKey) {
-      try {
-        return await callOpenAICompatibleProvider({
-          providerLabel: "groq",
-          endpoint: "https://api.groq.com/openai/v1/chat/completions",
-          apiKey: groqKey,
-          model: DEFAULT_GROQ_MODEL,
-          text: input.text.trim(),
-          context: input.context,
-        });
-      } catch (err) {
-        console.warn("Groq fast-path failed, falling back:", err);
+      for (const groqModel of [DEFAULT_GROQ_MODEL, FALLBACK_GROQ_MODEL]) {
+        try {
+          return await callOpenAICompatibleProvider({
+            providerLabel: "groq",
+            endpoint: "https://api.groq.com/openai/v1/chat/completions",
+            apiKey: groqKey,
+            model: groqModel,
+            text: input.text.trim(),
+            context: input.context,
+          });
+        } catch (err) {
+          console.warn(`Groq (${groqModel}) failed, trying next:`, err);
+        }
       }
     }
 
