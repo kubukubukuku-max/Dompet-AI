@@ -17,6 +17,7 @@ import {
   Trash2,
   Users,
   Wallet,
+  WifiOff,
   X,
 } from "lucide-react";
 import {
@@ -24,6 +25,9 @@ import {
   formatRupiah,
   getMonthBounds,
   getMonthYearString,
+  getReportYearOptions,
+  MIN_REPORT_YEAR,
+  STANDARD_CATEGORIES,
 } from "@/lib/format";
 import {
   supabase,
@@ -48,6 +52,38 @@ const MONTH_NAMES = [
   "Desember",
 ];
 
+interface CachedReportSnapshot {
+  transactions: TransactionRecord[];
+  budgets: BudgetRecord[];
+  debts: DebtRecord[];
+}
+
+function getReportCacheKey(monthYear: string): string {
+  return `dompet_ai_report_cache_v1_${monthYear}`;
+}
+
+function loadReportCache(monthYear: string): CachedReportSnapshot | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(getReportCacheKey(monthYear));
+    return raw ? (JSON.parse(raw) as CachedReportSnapshot) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveReportCache(monthYear: string, snapshot: CachedReportSnapshot) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      getReportCacheKey(monthYear),
+      JSON.stringify(snapshot)
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export default function LaporanPage() {
   const [selectedMonth, setSelectedMonth] = useState<number | null>(null);
   const [selectedYear, setSelectedYear] = useState<number | null>(null);
@@ -56,6 +92,7 @@ export default function LaporanPage() {
   const [budgets, setBudgets] = useState<BudgetRecord[]>([]);
   const [debts, setDebts] = useState<DebtRecord[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [isOffline, setIsOffline] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Budget form state
@@ -100,9 +137,18 @@ export default function LaporanPage() {
       if (budgetRes.error) throw budgetRes.error;
       if (debtRes.error) throw debtRes.error;
 
-      setTransactions((txRes.data ?? []) as TransactionRecord[]);
-      setBudgets((budgetRes.data ?? []) as BudgetRecord[]);
-      setDebts((debtRes.data ?? []) as DebtRecord[]);
+      const nextTxs = (txRes.data ?? []) as TransactionRecord[];
+      const nextBudgets = (budgetRes.data ?? []) as BudgetRecord[];
+      const nextDebts = (debtRes.data ?? []) as DebtRecord[];
+
+      setTransactions(nextTxs);
+      setBudgets(nextBudgets);
+      setDebts(nextDebts);
+      saveReportCache(monthYear, {
+        transactions: nextTxs,
+        budgets: nextBudgets,
+        debts: nextDebts,
+      });
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : "Gagal memuat data laporan."
@@ -113,14 +159,50 @@ export default function LaporanPage() {
   }, [selectedMonth, selectedYear]);
 
   useEffect(() => {
+    queueMicrotask(() => {
+      setIsOffline(typeof navigator !== "undefined" && !navigator.onLine);
+    });
+    const onOnline = () => setIsOffline(false);
+    const onOffline = () => setIsOffline(true);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
+
+  useEffect(() => {
     let active = true;
     const nowLocal = new Date();
     const targetMonth = selectedMonth ?? nowLocal.getMonth();
-    const targetYear = selectedYear ?? nowLocal.getFullYear();
+    const targetYear = Math.max(
+      MIN_REPORT_YEAR,
+      selectedYear ?? nowLocal.getFullYear()
+    );
     const { start, end } = getMonthBounds(targetYear, targetMonth);
     const monthYear = getMonthYearString(targetYear, targetMonth);
 
     async function fetchMonthData() {
+      const cached = loadReportCache(monthYear);
+      if (cached && active) {
+        if (selectedMonth === null) setSelectedMonth(targetMonth);
+        if (selectedYear === null) setSelectedYear(targetYear);
+        setTransactions(cached.transactions);
+        setBudgets(cached.budgets);
+        setDebts(cached.debts);
+        setLoading(false);
+      }
+
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        if (active) {
+          if (selectedMonth === null) setSelectedMonth(targetMonth);
+          if (selectedYear === null) setSelectedYear(targetYear);
+          setLoading(false);
+        }
+        return;
+      }
+
       try {
         const [txRes, budgetRes, debtRes] = await Promise.all([
           supabase
@@ -148,15 +230,26 @@ export default function LaporanPage() {
         if (budgetRes.error) throw budgetRes.error;
         if (debtRes.error) throw debtRes.error;
 
-        setTransactions((txRes.data ?? []) as TransactionRecord[]);
-        setBudgets((budgetRes.data ?? []) as BudgetRecord[]);
-        setDebts((debtRes.data ?? []) as DebtRecord[]);
+        const nextTxs = (txRes.data ?? []) as TransactionRecord[];
+        const nextBudgets = (budgetRes.data ?? []) as BudgetRecord[];
+        const nextDebts = (debtRes.data ?? []) as DebtRecord[];
+
+        setTransactions(nextTxs);
+        setBudgets(nextBudgets);
+        setDebts(nextDebts);
         setErrorMsg(null);
+        saveReportCache(monthYear, {
+          transactions: nextTxs,
+          budgets: nextBudgets,
+          debts: nextDebts,
+        });
       } catch (err) {
         if (!active) return;
-        setErrorMsg(
-          err instanceof Error ? err.message : "Gagal memuat data laporan."
-        );
+        if (!cached) {
+          setErrorMsg(
+            err instanceof Error ? err.message : "Gagal memuat data laporan."
+          );
+        }
       } finally {
         if (active) setLoading(false);
       }
@@ -338,9 +431,9 @@ export default function LaporanPage() {
     await loadData();
   };
 
-  const currentYear = selectedYear ?? 2026;
-  const currentMonth = selectedMonth ?? 0;
-  const yearOptions = [currentYear - 1, currentYear, currentYear + 1];
+  const currentYear = Math.max(MIN_REPORT_YEAR, selectedYear ?? MIN_REPORT_YEAR);
+  const currentMonth = selectedMonth ?? 11;
+  const yearOptions = getReportYearOptions(currentYear);
 
   return (
     <div className="min-h-dvh bg-[#f4f6f8] dark:bg-[#0b141a] text-[#111b21] dark:text-[#e9edef]">
@@ -350,6 +443,7 @@ export default function LaporanPage() {
           <div className="flex items-center gap-3">
             <Link
               href="/"
+              prefetch={true}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/15 hover:bg-white/25 transition-colors text-xs font-medium"
             >
               <ArrowLeft className="w-4 h-4" />
@@ -397,6 +491,22 @@ export default function LaporanPage() {
       </header>
 
       <main className="max-w-5xl mx-auto px-4 py-5 space-y-6">
+        <datalist id="dompet-standard-categories">
+          {STANDARD_CATEGORIES.map((cat) => (
+            <option key={cat} value={cat} />
+          ))}
+        </datalist>
+
+        {isOffline && (
+          <div className="rounded-xl bg-amber-100 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800/50 px-4 py-2.5 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
+            <WifiOff className="w-4 h-4 flex-shrink-0" />
+            <span>
+              Mode Offline — menampilkan data laporan terakhir yang tersimpan di
+              perangkat ini.
+            </span>
+          </div>
+        )}
+
         {errorMsg && (
           <div className="rounded-xl bg-rose-100 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800/50 px-4 py-2.5 text-xs text-rose-800 dark:text-rose-200">
             {errorMsg}
@@ -488,7 +598,8 @@ export default function LaporanPage() {
                 >
                   <input
                     type="text"
-                    placeholder="Kategori (mis: Makanan & Minuman)"
+                    list="dompet-standard-categories"
+                    placeholder="Pilih/ketik kategori (mis: Olahraga & Kebugaran)"
                     value={budgetCategory}
                     onChange={(e) => setBudgetCategory(e.target.value)}
                     required
@@ -734,6 +845,7 @@ export default function LaporanPage() {
                               <td className="py-2 pr-2">
                                 <input
                                   type="text"
+                                  list="dompet-standard-categories"
                                   value={editingTx.category}
                                   onChange={(e) =>
                                     setEditingTx({

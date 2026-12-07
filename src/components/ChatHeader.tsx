@@ -1,18 +1,32 @@
 "use client";
 
 import Link from "next/link";
-import { BarChart3, Wallet } from "lucide-react";
+import { BarChart3, Wallet, WifiOff } from "lucide-react";
 import { formatRupiah } from "@/lib/format";
 
 interface ChatHeaderProps {
   monthlyBalance: number;
   loadingBalance?: boolean;
+  isOffline?: boolean;
+  syncingQueue?: boolean;
+  pendingCount?: number;
 }
 
 export function ChatHeader({
   monthlyBalance,
   loadingBalance = false,
+  isOffline = false,
+  syncingQueue = false,
+  pendingCount = 0,
 }: ChatHeaderProps) {
+  const statusText = isOffline
+    ? pendingCount > 0
+      ? `Offline • ${pendingCount} pesan menunggu sinyal`
+      : "Mode Offline • Catatan disimpan di antrean"
+    : syncingQueue
+      ? `Menyinkronkan ${pendingCount} catatan...`
+      : "Online • Asisten Keuangan Cepat";
+
   return (
     <header className="sticky top-0 z-30 bg-[#008069] dark:bg-[#1f2c33] text-white shadow-sm">
       <div className="max-w-3xl mx-auto px-3 sm:px-4 py-2.5 flex items-center justify-between gap-2">
@@ -20,16 +34,26 @@ export function ChatHeader({
           <div className="relative flex-shrink-0 w-10 h-10 rounded-full bg-white/15 flex items-center justify-center border border-white/20">
             <Wallet className="w-5 h-5 text-white" />
             <span
-              className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-[#25d366] ring-2 ring-[#008069] dark:ring-[#1f2c33]"
+              className={`absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full ring-2 ring-[#008069] dark:ring-[#1f2c33] ${
+                isOffline ? "bg-amber-400" : "bg-[#25d366]"
+              }`}
               aria-hidden="true"
             />
           </div>
           <div className="min-w-0">
-            <h1 className="font-semibold text-base leading-tight truncate">
-              Dompet AI
-            </h1>
+            <div className="flex items-center gap-1.5">
+              <h1 className="font-semibold text-base leading-tight truncate">
+                Dompet AI
+              </h1>
+              {isOffline && (
+                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-amber-400/20 text-amber-200 text-[10px] font-medium">
+                  <WifiOff className="w-2.5 h-2.5" />
+                  Offline
+                </span>
+              )}
+            </div>
             <p className="text-[11px] sm:text-xs text-emerald-100/90 dark:text-[#8696a0] truncate">
-              Online • Asisten Keuangan
+              {statusText}
             </p>
           </div>
         </div>
@@ -50,6 +74,7 @@ export function ChatHeader({
 
           <Link
             href="/laporan"
+            prefetch={true}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/15 hover:bg-white/25 active:bg-white/30 transition-colors text-xs font-medium backdrop-blur-xs border border-white/15"
             title="Buka Laporan & Anggaran"
           >

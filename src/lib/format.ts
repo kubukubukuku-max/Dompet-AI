@@ -44,3 +44,31 @@ export function getMonthBounds(year: number, monthIndex: number): {
 export function getMonthYearString(year: number, monthIndex: number): string {
   return `${year}-${String(monthIndex + 1).padStart(2, "0")}`;
 }
+
+export const STANDARD_CATEGORIES = [
+  "Makanan & Minuman",
+  "Olahraga & Kebugaran",
+  "Transportasi",
+  "Belanja & Kebutuhan",
+  "Tagihan & Utilitas",
+  "Kesehatan",
+  "Pendidikan",
+  "Hiburan & Hobi",
+  "Keluarga & Sosial",
+  "Perawatan Diri",
+  "Tabungan & Investasi",
+  "Gaji",
+  "Bonus & Usaha",
+  "Lainnya",
+] as const;
+
+export const MIN_REPORT_YEAR = 2026;
+
+export function getReportYearOptions(activeYear: number): number[] {
+  const maxYear = Math.max(MIN_REPORT_YEAR, activeYear) + 1;
+  const years: number[] = [];
+  for (let y = MIN_REPORT_YEAR; y <= maxYear; y++) {
+    years.push(y);
+  }
+  return years;
+}

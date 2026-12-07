@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import { PinLockGuard } from "@/components/PinLockGuard";
+import { PwaRegistrar } from "@/components/PwaRegistrar";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -46,6 +47,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
     >
       <body className="min-h-full flex flex-col bg-[#efeae2] dark:bg-[#0b141a] text-[#111b21] dark:text-[#e9edef] selection:bg-[#00a884]/25">
+        <PwaRegistrar />
         <PinLockGuard>{children}</PinLockGuard>
       </body>
     </html>

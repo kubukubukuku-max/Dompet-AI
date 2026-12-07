@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Loader2, Sparkles } from "lucide-react";
+import { Loader2, Sparkles, WifiOff } from "lucide-react";
 import { ChatHeader } from "@/components/ChatHeader";
 import { ChatInputBar } from "@/components/ChatInputBar";
 import { DebtAlertBanner } from "@/components/DebtAlertBanner";
@@ -15,13 +15,27 @@ import { formatDateID, formatRupiah, getMonthBounds } from "@/lib/format";
 import { supabase, TABLES, type DebtRecord } from "@/lib/supabase";
 
 const ENTITY_STORAGE_KEY = "dompet_ai_message_entities_v1";
+const CHAT_CACHE_KEY = "dompet_ai_chat_cache_v1";
+const OFFLINE_QUEUE_KEY = "dompet_ai_offline_queue_v1";
 
 const QUICK_PROMPTS = [
   "Makan siang 35rb",
+  "Main futsal 50rb",
   "Gaji masuk 8jt",
   "Set budget makan 1.5jt",
-  "Pinjam uang ke Budi 100rb",
 ];
+
+interface CachedChatSnapshot {
+  messages: ChatMessageItem[];
+  monthlyBalance: number;
+  unpaidDebts: DebtRecord[];
+}
+
+interface OfflineQueueItem {
+  queueId: string;
+  text: string;
+  createdAt: string;
+}
 
 function loadSavedEntityMap(): Record<string, AttachedEntity> {
   if (typeof window === "undefined") return {};
@@ -55,16 +69,68 @@ function removeEntityFromMap(messageId: string) {
   }
 }
 
+function loadChatCache(): CachedChatSnapshot | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(CHAT_CACHE_KEY);
+    return raw ? (JSON.parse(raw) as CachedChatSnapshot) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveChatCache(snapshot: CachedChatSnapshot) {
+  if (typeof window === "undefined") return;
+  try {
+    const cleanMessages = snapshot.messages
+      .filter((m) => !m.isProactive && !m.pendingSync)
+      .slice(-80);
+    window.localStorage.setItem(
+      CHAT_CACHE_KEY,
+      JSON.stringify({
+        messages: cleanMessages,
+        monthlyBalance: snapshot.monthlyBalance,
+        unpaidDebts: snapshot.unpaidDebts,
+      })
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function loadOfflineQueue(): OfflineQueueItem[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(OFFLINE_QUEUE_KEY);
+    return raw ? (JSON.parse(raw) as OfflineQueueItem[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveOfflineQueue(items: OfflineQueueItem[]) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(items));
+  } catch {
+    // Ignore
+  }
+}
+
 export default function HomePage() {
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [unpaidDebts, setUnpaidDebts] = useState<DebtRecord[]>([]);
   const [monthlyBalance, setMonthlyBalance] = useState<number>(0);
   const [loadingInitial, setLoadingInitial] = useState<boolean>(true);
   const [sending, setSending] = useState<boolean>(false);
+  const [isOffline, setIsOffline] = useState<boolean>(false);
+  const [syncingQueue, setSyncingQueue] = useState<boolean>(false);
+  const [pendingCount, setPendingCount] = useState<number>(0);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const localSeqRef = useRef<number>(0);
+  const flushingRef = useRef<boolean>(false);
 
   const nextLocalId = (prefix: string) => {
     localSeqRef.current += 1;
@@ -88,19 +154,20 @@ export default function HomePage() {
         .order("due_date", { ascending: true, nullsFirst: false }),
     ]);
 
+    let balance = 0;
     if (txRes.data) {
-      const balance = txRes.data.reduce((acc, row) => {
+      balance = txRes.data.reduce((acc, row) => {
         const val = Number(row.amount) || 0;
         return row.type === "income" ? acc + val : acc - val;
       }, 0);
       setMonthlyBalance(balance);
     }
 
+    const debts = (debtRes.data ?? []) as DebtRecord[];
     if (debtRes.data) {
-      setUnpaidDebts(debtRes.data as DebtRecord[]);
-      return debtRes.data as DebtRecord[];
+      setUnpaidDebts(debts);
     }
-    return [];
+    return { balance, debts };
   }, []);
 
   const buildProactiveReminder = useCallback(
@@ -138,13 +205,147 @@ export default function HomePage() {
     []
   );
 
+  const flushOfflineQueue = useCallback(async () => {
+    if (flushingRef.current) return;
+    if (typeof navigator !== "undefined" && !navigator.onLine) return;
+
+    const queue = loadOfflineQueue();
+    if (queue.length === 0) {
+      setPendingCount(0);
+      return;
+    }
+
+    flushingRef.current = true;
+    setSyncingQueue(true);
+    setPendingCount(queue.length);
+
+    const remaining = [...queue];
+
+    try {
+      for (const item of queue) {
+        if (typeof navigator !== "undefined" && !navigator.onLine) break;
+
+        const response = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: item.text }),
+        });
+
+        const data = await response.json();
+        if (!response.ok) {
+          throw new Error(data.error || "Gagal menyinkronkan antrean.");
+        }
+
+        remaining.shift();
+        saveOfflineQueue(remaining);
+        setPendingCount(remaining.length);
+
+        const savedAssistantId: string | undefined = data.assistantMessage?.id;
+        const entity = (data.entity as AttachedEntity | null) ?? null;
+        if (savedAssistantId && entity) {
+          saveEntityToMap(savedAssistantId, entity);
+        }
+
+        const botMsg: ChatMessageItem = {
+          id: savedAssistantId,
+          localId: `bot-sync-${item.queueId}`,
+          sender: "bot",
+          content_type: "text",
+          text_content: data.reply,
+          created_at:
+            data.assistantMessage?.created_at ?? new Date().toISOString(),
+          entity,
+        };
+
+        setMessages((prev) => [
+          ...prev.map((m) =>
+            m.localId === item.queueId
+              ? {
+                  ...m,
+                  id: data.userMessage?.id,
+                  created_at: data.userMessage?.created_at ?? m.created_at,
+                  pendingSync: false,
+                }
+              : m
+          ),
+          botMsg,
+        ]);
+      }
+
+      await refreshFinancialSummary();
+      setErrorBanner(null);
+    } catch {
+      // Keep remaining items in queue for next retry
+    } finally {
+      flushingRef.current = false;
+      setSyncingQueue(false);
+    }
+  }, [refreshFinancialSummary]);
+
+  // Monitor online/offline state & auto-flush queue on reconnect
+  useEffect(() => {
+    queueMicrotask(() => {
+      const offlineNow = typeof navigator !== "undefined" && !navigator.onLine;
+      setIsOffline(offlineNow);
+      setPendingCount(loadOfflineQueue().length);
+      if (!offlineNow) {
+        void flushOfflineQueue();
+      }
+    });
+
+    const handleOnline = () => {
+      setIsOffline(false);
+      setErrorBanner(null);
+      void flushOfflineQueue();
+    };
+
+    const handleOffline = () => {
+      setIsOffline(true);
+    };
+
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, [flushOfflineQueue]);
+
+  // Initial load with instant local cache (stale-while-revalidate)
   useEffect(() => {
     let active = true;
 
     async function init() {
-      setLoadingInitial(true);
+      const cached = loadChatCache();
+      const queued = loadOfflineQueue();
+      const queuedBubbles: ChatMessageItem[] = queued.map((q) => ({
+        localId: q.queueId,
+        sender: "user",
+        content_type: "text",
+        text_content: q.text,
+        created_at: q.createdAt,
+        pendingSync: true,
+      }));
+
+      if (cached && active) {
+        const entityMap = loadSavedEntityMap();
+        const hydrated = cached.messages.map((m) => ({
+          ...m,
+          entity: m.id ? (entityMap[m.id] ?? m.entity ?? null) : (m.entity ?? null),
+        }));
+        setMessages([...hydrated, ...queuedBubbles]);
+        setMonthlyBalance(cached.monthlyBalance);
+        setUnpaidDebts(cached.unpaidDebts);
+        setLoadingInitial(false);
+      }
+
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        if (active) setLoadingInitial(false);
+        return;
+      }
+
       try {
-        const [msgRes, debts] = await Promise.all([
+        const [msgRes, summary] = await Promise.all([
           supabase
             .from(TABLES.MESSAGES)
             .select("*")
@@ -154,6 +355,7 @@ export default function HomePage() {
         ]);
 
         if (!active) return;
+        if (msgRes.error) throw msgRes.error;
 
         const entityMap = loadSavedEntityMap();
         const loadedMessages: ChatMessageItem[] = (msgRes.data ?? []).map(
@@ -163,19 +365,37 @@ export default function HomePage() {
           })
         );
 
-        const proactive = buildProactiveReminder(debts);
+        saveChatCache({
+          messages: loadedMessages,
+          monthlyBalance: summary.balance,
+          unpaidDebts: summary.debts,
+        });
+
+        const currentQueue = loadOfflineQueue();
+        const pendingBubbles: ChatMessageItem[] = currentQueue.map((q) => ({
+          localId: q.queueId,
+          sender: "user",
+          content_type: "text",
+          text_content: q.text,
+          created_at: q.createdAt,
+          pendingSync: true,
+        }));
+
+        const proactive = buildProactiveReminder(summary.debts);
         if (proactive) {
           loadedMessages.push(proactive);
         }
 
-        setMessages(loadedMessages);
+        setMessages([...loadedMessages, ...pendingBubbles]);
       } catch (err) {
         if (!active) return;
-        setErrorBanner(
-          err instanceof Error
-            ? err.message
-            : "Gagal memuat riwayat percakapan."
-        );
+        if (!cached) {
+          setErrorBanner(
+            err instanceof Error
+              ? err.message
+              : "Gagal memuat riwayat percakapan."
+          );
+        }
       } finally {
         if (active) setLoadingInitial(false);
       }
@@ -187,9 +407,31 @@ export default function HomePage() {
     };
   }, [buildProactiveReminder, refreshFinancialSummary]);
 
+  // Keep local snapshot updated whenever messages/balance/debts change
+  useEffect(() => {
+    if (loadingInitial) return;
+    saveChatCache({
+      messages,
+      monthlyBalance,
+      unpaidDebts,
+    });
+  }, [messages, monthlyBalance, unpaidDebts, loadingInitial]);
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, sending]);
+
+  const enqueueOfflineText = (localId: string, textValue: string, createdAt: string) => {
+    const queue = loadOfflineQueue();
+    queue.push({ queueId: localId, text: textValue, createdAt });
+    saveOfflineQueue(queue);
+    setPendingCount(queue.length);
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.localId === localId ? { ...m, pendingSync: true } : m
+      )
+    );
+  };
 
   const handleSendMessage = async (payload: {
     text?: string;
@@ -198,16 +440,46 @@ export default function HomePage() {
   }) => {
     setErrorBanner(null);
     const optimisticId = nextLocalId("temp-user");
+    const nowIso = new Date().toISOString();
+    const trimmedText = payload.text?.trim();
     const displayContent =
-      payload.text?.trim() ||
+      trimmedText ||
       (payload.image ? "[Mengirim gambar struk]" : "[Mengirim pesan suara]");
+
+    const currentlyOffline =
+      typeof navigator !== "undefined" && !navigator.onLine;
+
+    // Offline handling: queue text messages seamlessly; inform politely for media
+    if (currentlyOffline) {
+      if (trimmedText && !payload.image && !payload.audio) {
+        const queuedMsg: ChatMessageItem = {
+          localId: optimisticId,
+          sender: "user",
+          content_type: "text",
+          text_content: trimmedText,
+          created_at: nowIso,
+          pendingSync: true,
+        };
+        setMessages((prev) => [...prev, queuedMsg]);
+        const queue = loadOfflineQueue();
+        queue.push({ queueId: optimisticId, text: trimmedText, createdAt: nowIso });
+        saveOfflineQueue(queue);
+        setPendingCount(queue.length);
+        return;
+      }
+
+      setErrorBanner(
+        "Foto struk & pesan suara membutuhkan koneksi internet. Catatan teks tetap bisa dikirim saat offline!"
+      );
+      return;
+    }
 
     const optimisticUserMsg: ChatMessageItem = {
       localId: optimisticId,
       sender: "user",
       content_type: payload.image ? "image" : payload.audio ? "audio" : "text",
       text_content: displayContent,
-      created_at: new Date().toISOString(),
+      created_at: nowIso,
     };
 
     setMessages((prev) => [...prev, optimisticUserMsg]);
@@ -220,23 +492,7 @@ export default function HomePage() {
         body: JSON.stringify(payload),
       });
 
-      const rawText = await response.text();
-      let data: {
-        error?: string;
-        reply?: string;
-        userMessage?: { id: string; created_at: string };
-        assistantMessage?: { id: string; created_at: string };
-        entity?: AttachedEntity | null;
-      };
-      try {
-        data = JSON.parse(rawText);
-      } catch {
-        throw new Error(
-          response.status === 504 || response.status === 502
-            ? "Server AI sedang sibuk atau timeout. Silakan coba kirim ulang."
-            : `Respons server tidak valid (${response.status}). Silakan coba lagi.`
-        );
-      }
+      const data = await response.json();
       if (!response.ok) {
         throw new Error(data.error || "Gagal memproses pesan.");
       }
@@ -253,7 +509,7 @@ export default function HomePage() {
         localId: nextLocalId("bot"),
         sender: "bot",
         content_type: "text",
-        text_content: data.reply ?? "",
+        text_content: data.reply,
         created_at:
           data.assistantMessage?.created_at ?? new Date().toISOString(),
         entity,
@@ -262,7 +518,11 @@ export default function HomePage() {
       setMessages((prev) => [
         ...prev.map((m) =>
           m.localId === optimisticId && data.userMessage
-            ? { ...m, id: data.userMessage.id, created_at: data.userMessage.created_at }
+            ? {
+                ...m,
+                id: data.userMessage.id,
+                created_at: data.userMessage.created_at,
+              }
             : m
         ),
         botMsg,
@@ -270,6 +530,17 @@ export default function HomePage() {
 
       await refreshFinancialSummary();
     } catch (error) {
+      // If connection dropped mid-request on a text message, move to offline queue!
+      const lostConnection =
+        (typeof navigator !== "undefined" && !navigator.onLine) ||
+        error instanceof TypeError;
+
+      if (lostConnection && trimmedText && !payload.image && !payload.audio) {
+        setIsOffline(true);
+        enqueueOfflineText(optimisticId, trimmedText, nowIso);
+        return;
+      }
+
       const msg =
         error instanceof Error ? error.message : "Terjadi kesalahan jaringan.";
       setErrorBanner(msg);
@@ -299,6 +570,40 @@ export default function HomePage() {
       return;
     }
 
+    await refreshFinancialSummary();
+  };
+
+  const handleDeleteTransactionItem = async (
+    messageKey: string,
+    transactionId: string
+  ) => {
+    const { error } = await supabase
+      .from(TABLES.TRANSACTIONS)
+      .delete()
+      .eq("id", transactionId);
+
+    if (error) {
+      setErrorBanner(`Gagal menghapus transaksi: ${error.message}`);
+      return;
+    }
+
+    setMessages((prev) =>
+      prev.map((m) => {
+        if ((m.id ?? m.localId) !== messageKey) return m;
+        if (m.entity?.entityType !== "transactions") return m;
+        const remaining = m.entity.data.filter((tx) => tx.id !== transactionId);
+        if (remaining.length === 0) {
+          removeEntityFromMap(messageKey);
+          return { ...m, entity: null, deletedEntity: true };
+        }
+        const nextEntity: AttachedEntity = {
+          entityType: "transactions",
+          data: remaining,
+        };
+        saveEntityToMap(messageKey, nextEntity);
+        return { ...m, entity: nextEntity };
+      })
+    );
     await refreshFinancialSummary();
   };
 
@@ -385,40 +690,6 @@ export default function HomePage() {
     await refreshFinancialSummary();
   };
 
-  const handleDeleteTransactionItem = async (
-    messageKey: string,
-    transactionId: string
-  ) => {
-    const { error } = await supabase
-      .from(TABLES.TRANSACTIONS)
-      .delete()
-      .eq("id", transactionId);
-
-    if (error) {
-      setErrorBanner(`Gagal menghapus transaksi: ${error.message}`);
-      return;
-    }
-
-    setMessages((prev) =>
-      prev.map((m) => {
-        if ((m.id ?? m.localId) !== messageKey) return m;
-        if (m.entity?.entityType !== "transactions") return m;
-        const remaining = m.entity.data.filter((tx) => tx.id !== transactionId);
-        if (remaining.length === 0) {
-          removeEntityFromMap(messageKey);
-          return { ...m, entity: null, deletedEntity: true };
-        }
-        const nextEntity: AttachedEntity = {
-          entityType: "transactions",
-          data: remaining,
-        };
-        saveEntityToMap(messageKey, nextEntity);
-        return { ...m, entity: nextEntity };
-      })
-    );
-    await refreshFinancialSummary();
-  };
-
   const showEmptyWelcome = useMemo(
     () => !loadingInitial && messages.length === 0,
     [loadingInitial, messages.length]
@@ -429,7 +700,20 @@ export default function HomePage() {
       <ChatHeader
         monthlyBalance={monthlyBalance}
         loadingBalance={loadingInitial}
+        isOffline={isOffline}
+        syncingQueue={syncingQueue}
+        pendingCount={pendingCount}
       />
+
+      {isOffline && (
+        <div className="bg-slate-800 text-amber-200 px-3 py-1.5 text-center text-xs flex items-center justify-center gap-1.5">
+          <WifiOff className="w-3.5 h-3.5 flex-shrink-0" />
+          <span>
+            Tidak ada internet — catatan teks tetap bisa diketik & otomatis
+            dikirim saat online.
+          </span>
+        </div>
+      )}
 
       <DebtAlertBanner
         debts={unpaidDebts}
@@ -498,7 +782,7 @@ export default function HomePage() {
                   <span className="w-1.5 h-1.5 rounded-full bg-[#00a884] animate-bounce [animation-delay:-0.15s]" />
                   <span className="w-1.5 h-1.5 rounded-full bg-[#00a884] animate-bounce" />
                 </span>
-                <span>Dompet AI sedang mengetik...</span>
+                <span>Dompet AI sedang memproses...</span>
               </div>
             </div>
           )}

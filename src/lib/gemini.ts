@@ -4,8 +4,9 @@ const PRIMARY_GEMINI_MODEL = "gemini-3.5-flash";
 const FALLBACK_GEMINI_MODEL = "gemini-2.5-flash";
 const SECONDARY_FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite";
 
-const DEFAULT_GROQ_MODEL = process.env.GROQ_MODEL || "qwen/qwen3.8-27b";
+const DEFAULT_GROQ_MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-20b";
 const FALLBACK_GROQ_MODEL = "openai/gpt-oss-120b";
+const TERTIARY_GROQ_MODEL = "qwen/qwen3.8-27b";
 const DEFAULT_XAI_MODEL = process.env.XAI_MODEL || "grok-3-mini";
 
 export type FinancialIntent =
@@ -207,7 +208,21 @@ Aturan klasifikasi intent:
 1. "record_transaction": User mencatat pemasukan (gaji, bonus, jualan) atau pengeluaran (beli makan, bayar tagihan, struk belanja).
    - WAJIB PISAHKAN MULTI-ITEM: Jika user menyebutkan lebih dari 1 item/transaksi dalam satu pesan (contoh: "beli lauk 5 ribu dan sandal 10 ribu", atau "sarapan 15rb, parkir 2rb, beli pulsa 25rb"), JANGAN digabung menjadi 1 transaksi! Pecah menjadi beberapa objek terpisah di dalam array "transactions", masing-masing dengan amount, category, dan description yang tepat.
    - WAJIB COCOKKAN KATEGORI ANGGARAN YANG ADA: Periksa daftar "Anggaran kategori" pada konteks keuangan pengguna. Jika ada kategori anggaran yang maknanya cocok dengan item tersebut (misal anggaran "Uang Makan" atau "Makan" sudah ada, lalu user beli lauk/nasi/kopi), WAJIB gunakan nama kategori PERSIS seperti nama anggaran yang sudah ada itu agar langsung terpotong dari anggaran tersebut!
-   - Jika belum ada anggaran yang cocok, normalisasi kategori secara rapi dalam bahasa Indonesia: "Makanan & Minuman", "Transportasi", "Belanja", "Tagihan", "Hiburan", "Kesehatan", "Gaji", "Pendapatan Lainnya", "Lainnya".
+   - Jika belum ada anggaran yang cocok, pilih kategori paling tepat dalam bahasa Indonesia dari daftar standar berikut:
+     * "Makanan & Minuman" (makan, lauk, kopi, jajan, sembako makan)
+     * "Olahraga & Kebugaran" (futsal, gym, badminton, renang, lari, sepatu/alat olahraga)
+     * "Transportasi" (bensin, parkir, ojol, tol, servis kendaraan)
+     * "Belanja & Kebutuhan" (pakaian, sandal, barang rumah tangga, marketplace)
+     * "Tagihan & Utilitas" (listrik, air, internet, pulsa, kuota, kos/kontrakan)
+     * "Kesehatan" (obat, dokter, vitamin, klinik)
+     * "Pendidikan" (buku, kursus, SPP, alat tulis)
+     * "Hiburan & Hobi" (nonton, game, nongkrong, wisata, langganan streaming)
+     * "Keluarga & Sosial" (sedekah, hadiah, kondangan, bantu keluarga)
+     * "Perawatan Diri" (potong rambut, skincare, laundry, sabun)
+     * "Tabungan & Investasi" (nabung, emas, reksadana, saham)
+     * "Gaji" (gaji bulanan)
+     * "Bonus & Usaha" (bonus, freelance, hasil jualan, komisi)
+     * "Lainnya"
    - date_offset_days: 0 untuk hari ini, -1 untuk kemarin, dst.
 2. "set_budget": User ingin mengatur atau mengubah batas anggaran bulanan suatu kategori (misal: "set budget uang makan 1.5 juta").
 3. "record_debt": User mencatat hutang ("payable": user meminjam uang) atau piutang ("receivable": orang lain meminjam uang dari user).
@@ -291,11 +306,6 @@ function sleep(ms: number): Promise<void> {
 function normalizeStructuredResponse(
   raw: Record<string, unknown>
 ): GeminiStructuredResponse {
-  const intentRaw = String(raw.intent ?? "chat") as FinancialIntent;
-  const intent: FinancialIntent = VALID_INTENTS.includes(intentRaw)
-    ? intentRaw
-    : "chat";
-
   const reply_text =
     typeof raw.reply_text === "string" && raw.reply_text.trim()
       ? raw.reply_text.trim()
@@ -337,6 +347,19 @@ function normalizeStructuredResponse(
     }
   }
 
+  const intentRaw = String(raw.intent ?? "chat") as FinancialIntent;
+  let intent: FinancialIntent = VALID_INTENTS.includes(intentRaw)
+    ? intentRaw
+    : "chat";
+
+  // Safeguard if a fast LLM emits an alias intent when transactions/budget/debt exist
+  if (!VALID_INTENTS.includes(intentRaw)) {
+    if (transactions && transactions.length > 0) intent = "record_transaction";
+    else if (raw.budget) intent = "set_budget";
+    else if (raw.debt) intent = "record_debt";
+    else if (raw.settle_debt) intent = "settle_debt";
+  }
+
   return {
     intent,
     reply_text,
@@ -359,22 +382,29 @@ async function callOpenAICompatibleProvider(options: {
     ? `Konteks keuangan pengguna saat ini:\n${options.context}\n\nPesan pengguna:\n${options.text}`
     : options.text;
 
+  const isGptOss = options.model.includes("gpt-oss");
+  const requestBody: Record<string, unknown> = {
+    model: options.model,
+    temperature: 0.15,
+    max_completion_tokens: 650,
+    response_format: { type: "json_object" },
+    messages: [
+      { role: "system", content: SYSTEM_INSTRUCTION },
+      { role: "user", content: userContent },
+    ],
+  };
+  if (isGptOss) {
+    requestBody.reasoning_effort = "low";
+  }
+
   const res = await fetch(options.endpoint, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${options.apiKey}`,
     },
-    body: JSON.stringify({
-      model: options.model,
-      temperature: 0.2,
-      response_format: { type: "json_object" },
-      messages: [
-        { role: "system", content: SYSTEM_INSTRUCTION },
-        { role: "user", content: userContent },
-      ],
-    }),
-    signal: AbortSignal.timeout(8000),
+    body: JSON.stringify(requestBody),
+    signal: AbortSignal.timeout(5500),
   });
 
   if (!res.ok) {
@@ -457,7 +487,11 @@ export async function analyzeFinancialMessage(
   if (isTextOnly && input.text) {
     const groqKey = process.env.GROQ_API_KEY?.trim();
     if (groqKey) {
-      for (const groqModel of [DEFAULT_GROQ_MODEL, FALLBACK_GROQ_MODEL]) {
+      for (const groqModel of [
+        DEFAULT_GROQ_MODEL,
+        FALLBACK_GROQ_MODEL,
+        TERTIARY_GROQ_MODEL,
+      ]) {
         try {
           return await callOpenAICompatibleProvider({
             providerLabel: "groq",

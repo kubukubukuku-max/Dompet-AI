@@ -5,6 +5,7 @@ import {
   BellRing,
   Check,
   CheckCheck,
+  Clock,
   Pencil,
   Receipt,
   Target,
@@ -12,7 +13,12 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { formatDateID, formatRupiah, formatShortTime } from "@/lib/format";
+import {
+  formatDateID,
+  formatRupiah,
+  formatShortTime,
+  STANDARD_CATEGORIES,
+} from "@/lib/format";
 import type {
   BudgetRecord,
   DebtRecord,
@@ -31,6 +37,7 @@ export interface ChatMessageItem extends MessageRecord {
   entity?: AttachedEntity | null;
   deletedEntity?: boolean;
   isProactive?: boolean;
+  pendingSync?: boolean;
 }
 
 interface MessageBubbleProps {
@@ -391,10 +398,22 @@ export function MessageBubble({
                     </label>
                     <input
                       type="text"
+                      list={
+                        entity.entityType !== "debt"
+                          ? "dompet-bubble-categories"
+                          : undefined
+                      }
                       value={labelInput}
                       onChange={(e) => setLabelInput(e.target.value)}
                       className="w-full px-2 py-1 rounded border border-black/15 dark:border-white/15 bg-white dark:bg-[#202c33] text-xs"
                     />
+                    {entity.entityType !== "debt" && (
+                      <datalist id="dompet-bubble-categories">
+                        {STANDARD_CATEGORIES.map((cat) => (
+                          <option key={cat} value={cat} />
+                        ))}
+                      </datalist>
+                    )}
                   </div>
                 </div>
 
@@ -459,10 +478,23 @@ export function MessageBubble({
         )}
 
         <div className="mt-1 flex items-center justify-end gap-1 text-[10px] text-[#667781] dark:text-[#8696a0]">
-          <span>{formatShortTime(message.created_at)}</span>
-          {isUser && (
-            <CheckCheck className="w-3.5 h-3.5 text-[#53bdeb]" aria-label="Terkirim" />
-          )}
+          <span>
+            {message.pendingSync
+              ? "Menunggu sinyal..."
+              : formatShortTime(message.created_at)}
+          </span>
+          {isUser &&
+            (message.pendingSync ? (
+              <Clock
+                className="w-3.5 h-3.5 text-amber-500"
+                aria-label="Menunggu sinkronisasi"
+              />
+            ) : (
+              <CheckCheck
+                className="w-3.5 h-3.5 text-[#53bdeb]"
+                aria-label="Terkirim"
+              />
+            ))}
         </div>
       </div>
     </div>

@@ -18,6 +18,16 @@ interface ChatRequestBody {
   image?: MediaInput;
 }
 
+interface FinancialSnapshot {
+  contextText: string;
+  monthTransactions: TransactionRecord[];
+  budgets: BudgetRecord[];
+  unpaidDebts: DebtRecord[];
+  start: string;
+  end: string;
+  monthYear: string;
+}
+
 function formatRupiah(amount: number): string {
   return new Intl.NumberFormat("id-ID", {
     style: "currency",
@@ -48,7 +58,7 @@ function getCurrentMonthInfo(): {
   return { start, end, monthYear };
 }
 
-async function fetchFinancialContext(): Promise<string> {
+async function fetchFinancialSnapshot(): Promise<FinancialSnapshot> {
   const { start, end, monthYear } = getCurrentMonthInfo();
 
   const [txRes, budgetRes, debtRes] = await Promise.all([
@@ -57,26 +67,25 @@ async function fetchFinancialContext(): Promise<string> {
       .select("type, amount, category, description, transaction_date")
       .gte("transaction_date", start)
       .lte("transaction_date", end)
-      .order("transaction_date", { ascending: false })
-      .limit(30),
+      .order("transaction_date", { ascending: false }),
     supabase
       .from(TABLES.BUDGETS)
-      .select("category, limit_amount")
+      .select("id, month_year, category, limit_amount")
       .eq("month_year", monthYear),
     supabase
       .from(TABLES.DEBTS)
-      .select("debt_type, person_name, amount, description, due_date, status")
+      .select("id, debt_type, person_name, amount, description, due_date, status")
       .eq("status", "unpaid"),
   ]);
 
-  const transactions = (txRes.data ?? []) as TransactionRecord[];
+  const monthTransactions = (txRes.data ?? []) as TransactionRecord[];
   const budgets = (budgetRes.data ?? []) as BudgetRecord[];
   const unpaidDebts = (debtRes.data ?? []) as DebtRecord[];
 
-  const totalIncome = transactions
+  const totalIncome = monthTransactions
     .filter((t) => t.type === "income")
     .reduce((sum, t) => sum + Number(t.amount), 0);
-  const totalExpense = transactions
+  const totalExpense = monthTransactions
     .filter((t) => t.type === "expense")
     .reduce((sum, t) => sum + Number(t.amount), 0);
 
@@ -105,36 +114,35 @@ async function fetchFinancialContext(): Promise<string> {
     lines.push(`- Daftar hutang/piutang belum lunas: ${debtList}`);
   }
 
-  return lines.join("\n");
+  return {
+    contextText: lines.join("\n"),
+    monthTransactions,
+    budgets,
+    unpaidDebts,
+    start,
+    end,
+    monthYear,
+  };
 }
 
-async function checkCategoryBudgetWarning(
-  category: string
-): Promise<string | null> {
-  const { start, end, monthYear } = getCurrentMonthInfo();
-
-  const { data: budgetRows } = await supabase
-    .from(TABLES.BUDGETS)
-    .select("*")
-    .eq("month_year", monthYear)
-    .ilike("category", category)
-    .limit(1);
-
-  const budget = (budgetRows?.[0] as BudgetRecord | undefined) ?? null;
+function buildCategoryBudgetWarningFromSnapshot(
+  category: string,
+  budgets: BudgetRecord[],
+  allMonthTransactions: TransactionRecord[]
+): string | null {
+  const target = category.trim().toLowerCase();
+  const budget = budgets.find(
+    (b) => b.category.trim().toLowerCase() === target
+  );
   if (!budget) return null;
 
-  const { data: expenseRows } = await supabase
-    .from(TABLES.TRANSACTIONS)
-    .select("amount")
-    .eq("type", "expense")
-    .ilike("category", category)
-    .gte("transaction_date", start)
-    .lte("transaction_date", end);
+  const totalSpent = allMonthTransactions
+    .filter(
+      (tx) =>
+        tx.type === "expense" && tx.category.trim().toLowerCase() === target
+    )
+    .reduce((sum, tx) => sum + Number(tx.amount), 0);
 
-  const totalSpent = ((expenseRows ?? []) as { amount: number }[]).reduce(
-    (sum, row) => sum + Number(row.amount),
-    0
-  );
   const limit = Number(budget.limit_amount);
   const remaining = limit - totalSpent;
 
@@ -149,13 +157,7 @@ async function checkCategoryBudgetWarning(
   return `ℹ️ Sisa budget "${budget.category}" bulan ini: ${formatRupiah(remaining)} dari ${formatRupiah(limit)}.`;
 }
 
-async function checkUnpaidDebtsWarning(): Promise<string | null> {
-  const { data: unpaidRows } = await supabase
-    .from(TABLES.DEBTS)
-    .select("debt_type, person_name, amount, due_date")
-    .eq("status", "unpaid");
-
-  const unpaid = (unpaidRows ?? []) as DebtRecord[];
+function formatUnpaidDebtsWarning(unpaid: DebtRecord[]): string | null {
   if (unpaid.length === 0) return null;
 
   const today = new Date().toISOString().slice(0, 10);
@@ -189,7 +191,7 @@ async function checkUnpaidDebtsWarning(): Promise<string | null> {
 async function settleMatchingDebts(
   personName: string,
   paymentAmount: number | null
-): Promise<void> {
+): Promise<DebtRecord[]> {
   const { data: matchingDebts, error } = await supabase
     .from(TABLES.DEBTS)
     .select("*")
@@ -200,41 +202,47 @@ async function settleMatchingDebts(
   if (error) throw error;
 
   const debts = (matchingDebts ?? []) as DebtRecord[];
-  if (debts.length === 0) return;
-
   const nowIso = new Date().toISOString();
 
-  if (paymentAmount === null || paymentAmount <= 0) {
-    const ids = debts.map((d) => d.id).filter(Boolean) as string[];
-    if (ids.length > 0) {
-      const { error: updateError } = await supabase
-        .from(TABLES.DEBTS)
-        .update({ status: "paid", settled_at: nowIso })
-        .in("id", ids);
-      if (updateError) throw updateError;
-    }
-    return;
-  }
-
-  let remainingPayment = paymentAmount;
-  for (const debt of debts) {
-    if (remainingPayment <= 0 || !debt.id) break;
-    const debtAmount = Number(debt.amount);
-
-    if (remainingPayment >= debtAmount) {
-      await supabase
-        .from(TABLES.DEBTS)
-        .update({ status: "paid", settled_at: nowIso })
-        .eq("id", debt.id);
-      remainingPayment -= debtAmount;
+  if (debts.length > 0) {
+    if (paymentAmount === null || paymentAmount <= 0) {
+      const ids = debts.map((d) => d.id).filter(Boolean) as string[];
+      if (ids.length > 0) {
+        const { error: updateError } = await supabase
+          .from(TABLES.DEBTS)
+          .update({ status: "paid", settled_at: nowIso })
+          .in("id", ids);
+        if (updateError) throw updateError;
+      }
     } else {
-      await supabase
-        .from(TABLES.DEBTS)
-        .update({ amount: debtAmount - remainingPayment })
-        .eq("id", debt.id);
-      remainingPayment = 0;
+      let remainingPayment = paymentAmount;
+      for (const debt of debts) {
+        if (remainingPayment <= 0 || !debt.id) break;
+        const debtAmount = Number(debt.amount);
+
+        if (remainingPayment >= debtAmount) {
+          await supabase
+            .from(TABLES.DEBTS)
+            .update({ status: "paid", settled_at: nowIso })
+            .eq("id", debt.id);
+          remainingPayment -= debtAmount;
+        } else {
+          await supabase
+            .from(TABLES.DEBTS)
+            .update({ amount: debtAmount - remainingPayment })
+            .eq("id", debt.id);
+          remainingPayment = 0;
+        }
+      }
     }
   }
+
+  const { data: remainingRows } = await supabase
+    .from(TABLES.DEBTS)
+    .select("id, debt_type, person_name, amount, description, due_date, status")
+    .eq("status", "unpaid");
+
+  return (remainingRows ?? []) as DebtRecord[];
 }
 
 export async function GET() {
@@ -280,30 +288,35 @@ export async function POST(request: Request) {
     const userMessageContent =
       text || (image?.data ? "[Mengirim gambar struk]" : "[Mengirim pesan suara]");
 
-    const { data: userMsgData, error: userMsgError } = await supabase
-      .from(TABLES.MESSAGES)
-      .insert({
-        sender: "user",
-        content_type: contentType,
-        text_content: userMessageContent,
-        media_url: null,
-      })
-      .select()
-      .single();
+    // Parallel Wave 1: insert user message AND fetch financial snapshot simultaneously
+    const [userMsgRes, snapshot] = await Promise.all([
+      supabase
+        .from(TABLES.MESSAGES)
+        .insert({
+          sender: "user",
+          content_type: contentType,
+          text_content: userMessageContent,
+          media_url: null,
+        })
+        .select()
+        .single(),
+      fetchFinancialSnapshot().catch(() => null),
+    ]);
 
-    if (userMsgError) {
+    if (userMsgRes.error) {
       throw new Error(
-        `Gagal menyimpan pesan user: ${userMsgError.message}`
+        `Gagal menyimpan pesan user: ${userMsgRes.error.message}`
       );
     }
 
-    const context = await fetchFinancialContext().catch(() => undefined);
+    const userMsgData = userMsgRes.data;
 
+    // Wave 2: Fast AI analysis
     const aiResult = await analyzeFinancialMessage({
       text,
       audio,
       image,
-      context,
+      context: snapshot?.contextText,
     });
 
     const warnings: string[] = [];
@@ -350,39 +363,52 @@ export async function POST(request: Request) {
         };
       }
 
-      const uniqueExpenseCategories = Array.from(
-        new Set(
-          aiResult.transactions
-            .filter((tx) => tx.type === "expense")
-            .map((tx) => tx.category.trim())
-            .filter(Boolean)
-        )
-      );
+      if (snapshot) {
+        const inMonthNewTxs = savedTxs.filter(
+          (tx) =>
+            tx.transaction_date >= snapshot.start &&
+            tx.transaction_date <= snapshot.end
+        );
+        const combinedMonthTxs = [
+          ...snapshot.monthTransactions,
+          ...inMonthNewTxs,
+        ];
 
-      for (const category of uniqueExpenseCategories) {
-        const budgetWarning = await checkCategoryBudgetWarning(category);
-        if (budgetWarning) warnings.push(budgetWarning);
+        const uniqueExpenseCategories = Array.from(
+          new Set(
+            aiResult.transactions
+              .filter((tx) => tx.type === "expense")
+              .map((tx) => tx.category.trim())
+              .filter(Boolean)
+          )
+        );
+
+        for (const category of uniqueExpenseCategories) {
+          const budgetWarning = buildCategoryBudgetWarningFromSnapshot(
+            category,
+            snapshot.budgets,
+            combinedMonthTxs
+          );
+          if (budgetWarning) warnings.push(budgetWarning);
+        }
+
+        const debtWarning = formatUnpaidDebtsWarning(snapshot.unpaidDebts);
+        if (debtWarning) warnings.push(debtWarning);
       }
-
-      const debtWarning = await checkUnpaidDebtsWarning();
-      if (debtWarning) warnings.push(debtWarning);
     } else if (aiResult.intent === "set_budget" && aiResult.budget) {
       const { category, limit_amount } = aiResult.budget;
-      const { monthYear } = getCurrentMonthInfo();
+      const { monthYear } = snapshot ?? getCurrentMonthInfo();
       const nowIso = new Date().toISOString();
 
-      const { data: existing } = await supabase
-        .from(TABLES.BUDGETS)
-        .select("id")
-        .eq("month_year", monthYear)
-        .ilike("category", category)
-        .limit(1);
+      const existing = snapshot?.budgets.find(
+        (b) => b.category.trim().toLowerCase() === category.trim().toLowerCase()
+      );
 
-      if (existing && existing.length > 0) {
+      if (existing?.id) {
         const { data: updatedBudget, error: updateError } = await supabase
           .from(TABLES.BUDGETS)
           .update({ limit_amount, updated_at: nowIso })
-          .eq("id", existing[0].id)
+          .eq("id", existing.id)
           .select()
           .single();
         if (updateError) {
@@ -441,14 +467,14 @@ export async function POST(request: Request) {
         };
       }
     } else if (aiResult.intent === "settle_debt" && aiResult.settle_debt) {
-      await settleMatchingDebts(
+      const remainingUnpaid = await settleMatchingDebts(
         aiResult.settle_debt.person_name,
         aiResult.settle_debt.amount
       );
-      const debtWarning = await checkUnpaidDebtsWarning();
+      const debtWarning = formatUnpaidDebtsWarning(remainingUnpaid);
       if (debtWarning) warnings.push(debtWarning);
-    } else if (aiResult.intent === "query_report") {
-      const debtWarning = await checkUnpaidDebtsWarning();
+    } else if (aiResult.intent === "query_report" && snapshot) {
+      const debtWarning = formatUnpaidDebtsWarning(snapshot.unpaidDebts);
       if (debtWarning) warnings.push(debtWarning);
     }
 
